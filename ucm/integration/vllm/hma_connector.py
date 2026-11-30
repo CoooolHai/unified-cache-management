@@ -771,6 +771,10 @@ class UCMFAWAConnectorMetadata(KVConnectorMetadata):
     request_meta: dict[str, FAWARequestDispatchMeta] = field(default_factory=dict)
     # Preempted requests whose old dump notification can be retired.
     preempted_req_ids: set[str] = field(default_factory=set)
+    # Blocks the pool handed out (or reset) during this step's schedule(), among
+    # those an in-flight dump may still be reading. The worker waits for those
+    # dumps before the step's forward can overwrite them.
+    recycled_block_ids: frozenset[int] = frozenset()
 
 
 @dataclass
@@ -804,6 +808,9 @@ class FAWADumpTask:
     task: Task
     key_count: int
     event_handle: int
+    # Physical blocks the batch reads, so the drain can tell whether the pool
+    # already recycled one of them.
+    block_ids: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -833,6 +840,103 @@ def _ascend_block_size_is_logical() -> bool:
         f"(block_size_is_logical={is_logical})."
     )
     return is_logical
+
+
+class _DumpBlockWatch:
+    """Let a dump outlive the step that submitted it.
+
+    The block pool keeps the registry: every dumped block is released with a
+    reuse callback, so it can still be handed to another request and we learn
+    about it exactly when that happens. Nothing is pinned and no HBM is held, so
+    a block that is never recycled never costs a wait.
+    """
+
+    def __init__(self) -> None:
+        # The scheduler's pool, resolved from the first allocated block.
+        self.pool = None
+        # Blocks the pool reused during this step's schedule() (scheduler side).
+        self._recycled_out: set[int] = set()
+        # Blocks the pool reused since the last drain (worker side).
+        self._recycled_in: set[int] = set()
+
+    def bind_pool(self, blocks: "KVCacheBlocks") -> None:
+        for group in getattr(blocks, "blocks", ()):
+            for block in group:
+                pool_ref = getattr(block, "pool", None)
+                if pool_ref is not None:
+                    self.pool = pool_ref() if callable(pool_ref) else pool_ref
+                    return
+
+    def watch(self, dump_vllm_block_ids) -> None:
+        """Register the reuse callback for the blocks of one dump plan."""
+
+        block_ids = {block_id for group in dump_vllm_block_ids for block_id in group}
+        if not block_ids:
+            return
+        pool = self.pool
+        pool_blocks = getattr(pool, "blocks", ())
+        if pool is None or not hasattr(pool, "unpin_blocks"):
+            # No reuse hook available: assume every block may go away at once.
+            self._recycled_out.update(block_ids)
+            return
+        held, gone = [], []
+        for block_id in block_ids:
+            block = pool_blocks[block_id] if 0 <= block_id < len(pool_blocks) else None
+            if block is None or block.is_null or block.ref_cnt <= 0:
+                # Already outside every request's table: treat it as recycled.
+                gone.append(block_id)
+            else:
+                held.append(block)
+        failures = 0
+        for block in held:
+            # unpin_blocks() drops one caller-held reference and queues the
+            # block once that reaches zero. Take that reference first, so the
+            # call only installs the callback and never frees a live block.
+            block.ref_cnt += 1
+            try:
+                pool.unpin_blocks([block], self._on_reuse)
+            except Exception as e:
+                # Put our own reference back: the block stays owned as before
+                # and simply falls back to being waited for every step.
+                block.ref_cnt -= 1
+                gone.append(block.block_id)
+                if not failures:
+                    logger.error(
+                        "FAWA dump block watch failed; those dumps will wait "
+                        f"every step. {type(e).__name__}: {e}"
+                    )
+                failures += 1
+        self._recycled_out.update(gone)
+
+    def _on_reuse(self, block) -> None:
+        # Pool callback, runs inside allocate_slots(): keep it O(1).
+        self._recycled_out.add(block.block_id)
+
+    def take_recycled(self) -> frozenset[int]:
+        """Hand this step's recycled blocks to the worker and start over."""
+
+        recycled = frozenset(self._recycled_out)
+        self._recycled_out.clear()
+        return recycled
+
+    def merge_recycled(self, recycled) -> None:
+        self._recycled_in |= recycled
+
+    def needs_wait(self, dump_tasks: list[FAWADumpTask]) -> bool:
+        """Whether the pool took a block one of these dump tasks is reading."""
+
+        for dump_task in dump_tasks:
+            if not dump_task.block_ids:
+                # Coverage unknown: wait rather than risk an overwrite.
+                return True
+            if dump_task.block_ids & self._recycled_in:
+                return True
+        return False
+
+    def prune(self, pending: set[int]) -> None:
+        """Forget ids that no in-flight dump can be waiting for anymore."""
+
+        self._recycled_in &= pending
 
 
 class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
@@ -880,6 +984,10 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         self.requests_meta: dict[str, FAWARequestMeta] = {}
         self.tp_dump_tasks: dict[tuple, list[FAWADumpTask]] = {}
         self.wa_dump_block_wise = self.launch_config.get("wa_dump_block_wise", True)
+        # A dump is waited on only when the pool recycles one of its blocks, so
+        # it can stay in flight across a step boundary instead of being waited
+        # on right after it was submitted. Costs no HBM and no extra bookkeeping.
+        self._dump_watch = _DumpBlockWatch()
 
         # PCP expands the dump-ownership domain: with PCP>1 and DCP=1 every
         # PCP peer holds a full KV replica after the step's PCP gather, so
@@ -2013,6 +2121,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         blocks: "KVCacheBlocks",
         num_external_tokens: int,
     ) -> None:
+        watch = getattr(self, "_dump_watch", None)
+        if watch is not None and watch.pool is None:
+            watch.bind_pool(blocks)
         req_meta = self.requests_meta.get(request.request_id)
         if not isinstance(req_meta, FAWARequestMeta):
             return
@@ -2184,6 +2295,10 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     )
                 )
         req_meta.token_processed = computed_end_token
+        watch = getattr(self, "_dump_watch", None)
+        if watch is not None:
+            # Ask the pool to report when it reuses one of these blocks.
+            watch.watch(dump_vllm_block_ids)
 
         return FAWARequestDispatchMeta(
             load_keys=load_block_keys,
@@ -2290,7 +2405,13 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             for request_id, dispatch in requests_dispatch_meta.items()
             if dispatch.dump_keys
         )
-        return UCMFAWAConnectorMetadata(requests_dispatch_meta, preempted_req_ids)
+        metadata = UCMFAWAConnectorMetadata(requests_dispatch_meta, preempted_req_ids)
+        watch = getattr(self, "_dump_watch", None)
+        if watch is not None:
+            # allocate_slots() already ran, so every block the pool reused in
+            # this step is known now and must reach the worker with this metadata.
+            metadata.recycled_block_ids = watch.take_recycled()
+        return metadata
 
     def _submit_load_task(
         self,
@@ -2674,6 +2795,14 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         # no keys for a given request.
         self._async_dump_req_ids.update(dump_plans)
         dump_request_ids = tuple(dump_plans)
+        # Every physical block this batch may read, so the drain can tell
+        # whether the pool recycled one of them before the next forward.
+        batch_block_ids = frozenset(
+            block_id
+            for request in dump_plans.values()
+            for group_block_ids in request.dump_vllm_block_ids
+            for block_id in group_block_ids
+        )
         fa_dump_keys: list[bytes] = []
         wa_dump_keys: list[bytes] = []
         fa_ptr_rows: list[np.ndarray] = []
@@ -2798,6 +2927,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     event_handle,
                     fa_dump_blocks_by_request,
                 )
+                fa_dump_task.block_ids = batch_block_ids
                 self.tp_dump_tasks.setdefault(dump_request_ids, []).append(fa_dump_task)
                 save_bytes += fa_dump_task.key_count * self.file_size["FA"]
             except Exception as e:
@@ -2816,6 +2946,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     event_handle,
                     wa_dump_blocks_by_request,
                 )
+                wa_dump_task.block_ids = batch_block_ids
                 self.tp_dump_tasks.setdefault(dump_request_ids, []).append(wa_dump_task)
                 save_bytes += wa_dump_task.key_count * self.file_size["WA"]
             except Exception as e:
@@ -2872,26 +3003,36 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         block vLLM from releasing HBM blocks, so failed tasks are logged and then
         removed from tracking. If ``request_ids`` is None, drain every pending
         task; otherwise drain only task batches containing one of those requests.
+
+        Otherwise a pending batch is left in flight until the pool recycles one of
+        its blocks, so a dump gets a full step to finish instead of being waited
+        on right after it was submitted.
         """
         if request_ids is not None and not request_ids:
             return
 
         finished_chunk_req_ids = []
         for chunk_request_ids, dump_tasks in self.tp_dump_tasks.items():
-            if request_ids is None or request_ids.intersection(chunk_request_ids):
-                finished_chunk_req_ids.append(chunk_request_ids)
-                for dump_task in dump_tasks:
-                    try:
-                        self._rank_consistency.wait_dump(dump_task.task)
-                    except Exception as e:
-                        logger.error(
-                            "Best-effort FAWA dump task failed; external cache may miss. "
-                            f"label={dump_task.label}, keys={dump_task.key_count}, "
-                            f"{type(e).__name__}: {e}"
-                        )
-                        self._record_counter("connector_dump_wait_errors_total")
-                    finally:
-                        self.device.destroy_event_handle(dump_task.event_handle)
+            if request_ids is None:
+                watch = getattr(self, "_dump_watch", None)
+                if watch is not None and not watch.needs_wait(dump_tasks):
+                    # Nothing of this batch has been overwritten yet.
+                    continue
+            elif not request_ids.intersection(chunk_request_ids):
+                continue
+            finished_chunk_req_ids.append(chunk_request_ids)
+            for dump_task in dump_tasks:
+                try:
+                    self._rank_consistency.wait_dump(dump_task.task)
+                except Exception as e:
+                    logger.error(
+                        "Best-effort FAWA dump task failed; external cache may miss. "
+                        f"label={dump_task.label}, keys={dump_task.key_count}, "
+                        f"{type(e).__name__}: {e}"
+                    )
+                    self._record_counter("connector_dump_wait_errors_total")
+                finally:
+                    self.device.destroy_event_handle(dump_task.event_handle)
 
         for request_ids in finished_chunk_req_ids:
             self.tp_dump_tasks.pop(request_ids, None)
@@ -2901,15 +3042,32 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
     ) -> None:
         # Worker side method
         # This hook runs before the next load/forward can overwrite cache data.
-        # Drain all previous-step dumps, not only explicitly preempted requests:
-        # a running request's sliding-window blocks may also be recycled by the
-        # next allocate_slots() call.
-        self._drain_best_effort_dump_tasks()
+        # Drain the dumps whose blocks the pool already recycled, plus those of
+        # explicitly preempted requests: a running request's sliding-window
+        # blocks can be handed to another request by allocate_slots().
         preempted_req_ids = (
             kv_connector_metadata
             if isinstance(kv_connector_metadata, set)
             else kv_connector_metadata.preempted_req_ids
         )
+        watch = getattr(self, "_dump_watch", None)
+        if watch is not None and not isinstance(kv_connector_metadata, set):
+            watch.merge_recycled(kv_connector_metadata.recycled_block_ids)
+        # A preempted request must stop reading before finish_dump() aborts it;
+        # without the reuse registry every pending dump has to be drained.
+        drain_req_ids = preempted_req_ids if watch is not None else None
+        self._drain_best_effort_dump_tasks(drain_req_ids or None)
+        if watch is not None:
+            # Keep only ids an in-flight batch can still wait for, so a stale
+            # id cannot force a wait on some later, unrelated batch.
+            watch.prune(
+                {
+                    block_id
+                    for dump_tasks in self.tp_dump_tasks.values()
+                    for dump_task in dump_tasks
+                    for block_id in dump_task.block_ids
+                }
+            )
         if preempted_req_ids:
             self._rank_consistency.finish_dump(preempted_req_ids)
             self._async_dump_req_ids.difference_update(preempted_req_ids)

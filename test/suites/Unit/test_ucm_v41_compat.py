@@ -1949,6 +1949,7 @@ class UCMV41CompatibilityTest(unittest.TestCase):
                     total_hit_block_num=2,
                     hbm_hit_block_num=0,
                     token_processed=128,
+                    sched_processed=128,
                     num_token_ids=256,
                     vllm_block_ids=(),
                 )

@@ -27,6 +27,8 @@ def _engine_protocol():
         field=field,
         chain=chain,
         logger=Mock(),
+        is_forward_context_available=lambda: True,
+        get_forward_context=lambda: None,
         RequestStatus=SimpleNamespace(WAITING_FOR_REMOTE_KVS="waiting"),
     )
     for path, class_name, methods in (
@@ -36,7 +38,11 @@ def _engine_protocol():
             "KVOutputAggregator",
             {"__init__", "aggregate"},
         ),
-        ("vllm/v1/worker/gpu/kv_connector.py", "ActiveKVConnector", {"post_forward"}),
+        (
+            "vllm/v1/worker/gpu/kv_connector.py",
+            "ActiveKVConnector",
+            {"pre_forward", "_build_load_kwargs", "_start_load_kv", "post_forward"},
+        ),
         (
             "vllm/v1/core/sched/scheduler.py",
             "Scheduler",
@@ -66,12 +72,15 @@ def _engine_protocol():
 
 
 @pytest.mark.parametrize("recompute", [False, True])
-def test_fawa_failure_survives_worker_output_tp_aggregation_and_scheduler(recompute):
+@pytest.mark.parametrize("mode", ["async", "native_overlap"])
+def test_fawa_failure_survives_worker_output_tp_aggregation_and_scheduler(
+    recompute, mode
+):
     engine = _engine_protocol()
     workers = [_async_fawa_worker(), _async_fawa_worker()]
     adapters = []
     for worker in workers:
-        worker.start_load_kv(None)
+        worker.fawa_load_mode = mode
         outer = object.__new__(UCMConnector)
         outer.connector = worker
         outer.get_kv_connector_stats = Mock(return_value=None)
@@ -82,6 +91,16 @@ def test_fawa_failure_survives_worker_output_tp_aggregation_and_scheduler(recomp
         adapter._disabled = False
         adapter._pending_load_kwargs = None
         adapter.kv_connector = outer
+        # A steady-state prefetch batch has compute but no synchronous
+        # load. MRV2 calls start_load_kv only in post_forward in this case.
+        adapter.pre_forward(
+            SimpleNamespace(
+                kv_connector_metadata=worker._get_connector_metadata(),
+                has_sync_kv_loads=False,
+            )
+        )
+        for store in (worker.fa_store, worker.wa_store):
+            assert store.load_data.call_count == int(mode == "native_overlap")
         adapters.append(adapter)
 
     def aggregate_step():
@@ -92,20 +111,19 @@ def test_fawa_failure_survives_worker_output_tp_aggregation_and_scheduler(recomp
         return aggregator.aggregate(outputs).kv_connector_output
 
     aggregator = engine.KVOutputAggregator(expected_finished_count=2)
-    first = list(workers[0]._load_wait_executor.futures.values())
-    second = list(workers[1]._load_wait_executor.futures.values())
-    first[0].set_exception(TimeoutError("FA timeout after drain"))
+    workers[0].fa_store.check.return_value = True
+    workers[0].fa_store.wait.side_effect = TimeoutError("FA timeout after drain")
     # WA is still writing: even the failed worker must not report completion.
     output = aggregate_step()
     assert not output.finished_recving and not output.failed_recving
-    first[1].set_result(None)
+    workers[0].wa_store.check.return_value = True
     output = aggregate_step()
     # Rank 0 has failed and drained, but rank 1 still owns its HBM buffers.
     assert not output.finished_recving and not output.failed_recving
     assert not output.invalid_block_ids
     assert aggregator._failed_recving_pending == {"req"}
-    for future in second:
-        future.set_result(None)
+    workers[1].fa_store.check.return_value = True
+    workers[1].wa_store.check.return_value = True
     output = aggregate_step()
     assert output.finished_recving == output.failed_recving == {"req"}
     assert output.invalid_block_ids == set()
@@ -134,3 +152,9 @@ def test_fawa_failure_survives_worker_output_tp_aggregation_and_scheduler(recomp
         with pytest.raises(RuntimeError, match="multiple KV cache groups"):
             scheduler._handle_invalid_blocks({10}, {})
     assert not aggregate_step().failed_recving
+    for worker in workers:
+        for store in (worker.fa_store, worker.wa_store):
+            assert store.load_data.call_count == 1
+        assert not worker._pending_fawa_loads
+        assert not worker._async_load_event_refs
+        assert sorted(worker.device.created) == sorted(worker.device.destroyed)

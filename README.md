@@ -20,6 +20,8 @@
 
 </div>
 
+**dev-0.34** · [FAWA cross-request prefetch on Ascend — setup and benchmark guide (中文)](./scripts/trace_fawa/v034/README.md)
+
 ## What is UCM?
 
 **Unified Cache Manager (UCM) is a unified KV Cache layer between inference engines and storage.** It manages cache reuse, placement, and movement so that compatible requests and inference instances can reuse existing computation.

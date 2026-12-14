@@ -51,6 +51,26 @@ def _trace(obj, name, dp, details=None):
     setattr(obj, name, timed)
 
 
+def _schedule_detail(args, kwargs, output):
+    metadata = getattr(output, "kv_connector_metadata", None)
+    children = getattr(metadata, "metadata", None)
+    plans = children if isinstance(children, (list, tuple)) else (metadata,)
+    sync, prefetch = [], []
+    for plan in plans:
+        requests = getattr(plan, "request_meta", None)
+        if not isinstance(requests, dict):
+            continue
+        for req_id, dispatch in requests.items():
+            keys = getattr(dispatch, "load_keys", None)
+            if isinstance(keys, list) and keys and hasattr(dispatch, "load_async"):
+                (prefetch if dispatch.load_async else sync).append(req_id)
+    return (
+        f"tokens={output.total_num_scheduled_tokens} "
+        f"compute={getattr(output, 'num_scheduled_tokens', {})!r} "
+        f"sync={sync!r} prefetch={prefetch!r}"
+    )
+
+
 def _instrument_loop(core):
     # Instrument the concrete scheduler and bound step_fn chosen at startup,
     # including Ascend overrides and the async batch-queue path.
@@ -83,12 +103,7 @@ def _instrument_loop(core):
         dp,
         lambda a, k, out: f"{step} executed={out[1]} queued={len(core.batch_queue or ())}",
     )
-    _trace(
-        sched,
-        "schedule",
-        dp,
-        lambda a, k, out: f"tokens={out.total_num_scheduled_tokens}",
-    )
+    _trace(sched, "schedule", dp, _schedule_detail)
     _trace(sched, "update_from_output", dp)
 
     def received(args, kwargs, result):

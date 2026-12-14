@@ -841,6 +841,9 @@ class FAWARequestMeta:
     # Actual scheduling progress: it keeps advancing through decode, and the
     # sliding window follows it, not the clamped dump boundary.
     sched_processed: int = 0
+    # Keep the lookup decision through allocation. Sync loads are emitted
+    # together with the first compute chunk, not as load-only dispatches.
+    load_async: bool = True
 
 
 @dataclass
@@ -1030,6 +1033,26 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         self.requests_meta: dict[str, FAWARequestMeta] = {}
         self.tp_dump_tasks: dict[tuple, list[FAWADumpTask]] = {}
         self.wa_dump_block_wise = self.launch_config.get("wa_dump_block_wise", True)
+        self.fawa_load_mode = self.launch_config.get("fawa_load_mode", "async")
+        if self.fawa_load_mode not in ("async", "sync", "overlap", "native_overlap"):
+            raise ValueError(
+                "fawa_load_mode must be async, sync, overlap or native_overlap"
+            )
+        if self.fawa_load_mode == "native_overlap":
+            # vLLM consults may_load_async for full batches only with this cap.
+            inflight_kv_loads = getattr(
+                getattr(vllm_config, "scheduler_config", None),
+                "max_num_inflight_kv_loads",
+                None,
+            )
+            if inflight_kv_loads is None or inflight_kv_loads <= 0:
+                raise ValueError(
+                    "fawa_load_mode=native_overlap requires a positive "
+                    "--max-num-inflight-kv-loads (start with 1)"
+                )
+        self._fawa_batch_has_compute = False
+        self._fawa_may_load_async_seen = False
+        self._submitted_at_bind = False
         # A dump only has to be waited on once a sliding window drops a block it
         # reads, so it can stay in flight across step boundaries instead of being
         # waited on right after it was submitted.
@@ -2047,6 +2070,26 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     f"FAWA {label} hotness update failed. " f"{type(e).__name__}: {e}"
                 )
 
+    def _fawa_native_overlap(self) -> bool:
+        """Whether cross-request prefetch rides on vLLM's in-flight KV loads."""
+        return getattr(self, "fawa_load_mode", "async") == "native_overlap"
+
+    def may_load_async(self, request: "Request") -> bool:
+        """Hint at enqueue time, without a store lookup or a batch decision."""
+        if not self._fawa_native_overlap():
+            return False
+        self._fawa_may_load_async_seen = True
+        params = getattr(request, "kv_transfer_params", None)
+        if (params and params.get("do_remote_prefill")) or getattr(
+            request, "skip_reading_external_kv", False
+        ):
+            return False
+        # Same necessary condition as the lookup's skip in
+        # get_num_new_matched_tokens for a request that has nothing computed.
+        return request.num_tokens > max(
+            self.persist_token_threshold, self.load_tokens_threshold
+        )
+
     def get_num_new_matched_tokens(
         self,
         request: "Request",
@@ -2146,6 +2189,37 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             wa_hbm_hit_block_num += external_hit_blocks
 
         # TODO :for HMA, vllm should offer all kv group's prefix block hits，so that more FA blocks can be reused
+        mode = getattr(self, "fawa_load_mode", "async")
+        load_async = mode == "async" and external_hit_tokens > 0
+        if mode == "overlap" and external_hit_tokens > 0:
+            # The scheduler supplies a remaining compute budget only when
+            # another request has real work and a prefetch slot is available.
+            if not hasattr(request, "_ucm_fawa_prefetch_budget"):
+                raise RuntimeError(
+                    "fawa_load_mode=overlap requires the FAWA scheduler patch"
+                )
+            budget = request._ucm_fawa_prefetch_budget
+            remaining = request.num_tokens - num_computed_tokens - external_hit_tokens
+            load_async = budget is not None and remaining > budget
+        if mode == "native_overlap":
+            # Only a successful allocation in this batch confirms compute
+            # to overlap with. Repeated lookups alone must stay synchronous.
+            params = getattr(request, "kv_transfer_params", None)
+            load_async = (
+                external_hit_tokens > 0
+                and self._fawa_batch_has_compute
+                and not (params and params.get("do_remote_prefill"))
+                and not getattr(request, "skip_reading_external_kv", False)
+            )
+            if not self._fawa_may_load_async_seen:
+                logger.warning_once(
+                    "fawa_load_mode=native_overlap: may_load_async() never reached "
+                    "the FAWA connector; the Ascend UCMConnectorV1 wrapper does not "
+                    "forward it. Use kv_connector=UCMConnector with "
+                    "kv_connector_module_path=ucm.integration.vllm.ucm_connector to "
+                    "prefetch while a full batch computes."
+                )
+
         self.requests_meta[request.request_id] = FAWARequestMeta(
             ucm_block_ids=canonical_hashes,
             hbm_hit_block_num=wa_hbm_hit_block_num,
@@ -2153,6 +2227,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             num_token_ids=request.num_tokens,
             token_processed=num_total_hit_tokens,
             sched_processed=num_total_hit_tokens,
+            load_async=load_async,
         )
         logger.info_once(
             f"FAWA request_id: {request.request_id}, "
@@ -2162,7 +2237,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             f"load blocks: {total_hit_block_num - wa_hbm_hit_block_num}, "
             f"dump blocks: {len(canonical_hashes) - total_hit_block_num}, "
         )
-        return external_hit_tokens, external_hit_tokens > 0
+        return external_hit_tokens, load_async
 
     def update_state_after_alloc(
         self,
@@ -2171,6 +2246,15 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         num_external_tokens: int,
     ) -> None:
         req_meta = self.requests_meta.get(request.request_id)
+        if getattr(self, "fawa_load_mode", None) == "native_overlap":
+            # An unselected AscendMultiConnector child gets empty blocks and
+            # zero external tokens even when a sibling parks the request.
+            # A promoted FAWA load, in contrast, owns real allocated blocks.
+            groups = getattr(blocks, "blocks", None)
+            if (groups is None or any(groups)) and (
+                num_external_tokens <= 0 or not getattr(req_meta, "load_async", True)
+            ):
+                self._fawa_batch_has_compute = True
         if not isinstance(req_meta, FAWARequestMeta):
             return
         if num_external_tokens <= 0:
@@ -2184,6 +2268,10 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     req_meta.hbm_hit_block_num * self.hash_block_size
                 )
                 req_meta.sched_processed = req_meta.token_processed
+            return
+        if not getattr(req_meta, "load_async", True):
+            # build_connector_meta receives the complete block table and
+            # creates the combined load/dump plan for this compute step.
             return
         block_ids = tuple(list(group) for group in blocks.get_block_ids())
         if len(block_ids) != len(self.group_metas):
@@ -2407,6 +2495,10 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> UCMFAWAConnectorMetadata:
+        # The batch state belongs to one schedule() call and this is its last
+        # connector hook. Clear it first, so a failed build cannot carry it
+        # into the next batch.
+        self._fawa_batch_has_compute = False
         # A request cancelled after a forced preemption can already be waiting
         # for its dump completion. Let get_finished report it after the drain.
         preempted_req_ids = set(scheduler_output.preempted_req_ids or ()).difference(
@@ -2699,11 +2791,33 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             for request in metadata.request_meta.values()
         )
 
+    def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
+        super().bind_connector_metadata(connector_metadata)
+        # A mixed batch already calls start_load_kv before forward. Preserve
+        # demand-first submission order there. An async-only batch would wait
+        # until post_forward, so submit it now behind the recorded event.
+        self._submitted_at_bind = False
+        if (
+            self._fawa_native_overlap()
+            and getattr(self, "_bound_async_load_event", 0)
+            and isinstance(connector_metadata, UCMFAWAConnectorMetadata)
+            and not any(
+                req.load_keys and not req.load_async
+                for req in connector_metadata.request_meta.values()
+            )
+        ):
+            # Includes failed submissions. Never retry them at post_forward.
+            self._submitted_at_bind = True
+            self._start_fawa_loads(connector_metadata)
+
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         metadata = self._get_connector_metadata()
         if not isinstance(metadata, UCMFAWAConnectorMetadata):
             raise RuntimeError(f"Unexpected FAWA metadata type: {type(metadata)}")
+        if not getattr(self, "_submitted_at_bind", False):
+            self._start_fawa_loads(metadata)
 
+    def _start_fawa_loads(self, metadata: UCMFAWAConnectorMetadata) -> None:
         # Sync loads share a prerequisite released below. Async requests
         # retain the event from metadata binding until their tasks drain.
         load_event_handle = 0

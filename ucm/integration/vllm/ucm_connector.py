@@ -4335,6 +4335,14 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             per_engine_labelvalues,
         )
 
+    def may_load_async(self, request: "Request") -> bool:
+        """Preserve vLLM's P/D hint and allow FAWA to nominate other requests."""
+        params = getattr(request, "kv_transfer_params", None)
+        if params and params.get("do_remote_prefill"):
+            return True
+        may_load_async = getattr(self.connector, "may_load_async", None)
+        return bool(may_load_async and may_load_async(request))
+
     @_record_connector_interface_duration
     def get_num_new_matched_tokens(
         self,

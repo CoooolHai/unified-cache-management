@@ -112,7 +112,11 @@ def _load_hma_methods(names):
         ),
         "extract_layer_index": lambda name: int(name.split(".")[1]),
         "logger": types.SimpleNamespace(
-            info_once=lambda *_args: None, info=lambda *_args: None
+            info_once=lambda *_args: None,
+            info=lambda *_args: None,
+            warning=lambda *_args: None,
+            warning_once=lambda *_args: None,
+            error=lambda *_args: None,
         ),
     }
     store_helpers = [
@@ -744,7 +748,7 @@ class UCMV41CompatibilityTest(unittest.TestCase):
             )
 
     def test_v41_external_load_waits_for_compute_before_submitting_copies(self):
-        methods = _load_hma_methods(["start_load_kv"])
+        methods = _load_hma_methods(["start_load_kv", "_start_fawa_loads"])
         methods["UCMFAWAConnectorMetadata"] = types.SimpleNamespace
         for is_v41, has_hit, has_window in (
             (True, True, True),
@@ -785,6 +789,9 @@ class UCMV41CompatibilityTest(unittest.TestCase):
                     _wait_all_load_task=lambda tasks: events.append(
                         tuple(task.label for task in tasks)
                     ),
+                )
+                connector._start_fawa_loads = types.MethodType(
+                    methods["_start_fawa_loads"], connector
                 )
                 methods["start_load_kv"](connector, None)
                 if has_hit:
@@ -1929,6 +1936,285 @@ class UCMV41CompatibilityTest(unittest.TestCase):
             ]
             self.assertEqual(dispatch.dump_keys, expected)
             self.assertEqual(request.token_processed, computed + 64)
+
+    def _fawa_prefetch_scheduler(self, mode):
+        methods = _load_hma_methods(
+            {
+                "get_num_new_matched_tokens",
+                "update_state_after_alloc",
+                "_generate_dispatch_meta",
+                "_slice_group_block_ids",
+                "build_connector_meta",
+                "_fawa_native_overlap",
+                "may_load_async",
+            }
+        )
+        methods["UCMFAWAConnectorMetadata"] = lambda requests, preempted: (
+            types.SimpleNamespace(request_meta=requests)
+        )
+        methods["FAWARequestDispatchMeta"] = lambda **kw: types.SimpleNamespace(
+            load_async=False, **kw
+        )
+        scheduler = types.SimpleNamespace()
+        for name in (
+            "get_num_new_matched_tokens",
+            "update_state_after_alloc",
+            "_generate_dispatch_meta",
+            "_slice_group_block_ids",
+            "build_connector_meta",
+            "_fawa_native_overlap",
+            "may_load_async",
+        ):
+            setattr(scheduler, name, types.MethodType(methods[name], scheduler))
+        scheduler.fawa_load_mode = mode
+        scheduler._fawa_batch_has_compute = False
+        scheduler._fawa_may_load_async_seen = False
+        scheduler._pending_async_load_dispatches = {}
+        scheduler._async_load_req_ids = set()
+        scheduler._async_dump_req_ids = set()
+        scheduler.requests_meta = {}
+        scheduler.hash_block_size = 64
+        scheduler.prefix_replay_tokens = 0
+        scheduler.persist_token_threshold = scheduler.load_tokens_threshold = 0
+        scheduler.is_v41_layout = True
+        scheduler.transient_group_ids = set()
+        scheduler.window_group_ids = [1]
+        scheduler.wa_dump_block_wise = True
+        scheduler.group_metas = {
+            0: types.SimpleNamespace(token_block_size=64),
+            1: types.SimpleNamespace(
+                token_block_size=64, tail_tokens=64, tail_blocks=1
+            ),
+        }
+        scheduler.request_block_hasher = lambda req: [b"a", b"b", b"c"]
+        scheduler._lookup_external_hit_blocks = lambda keys: 2
+        scheduler._prefetch_hit_key_hotness = lambda *_: None
+        return scheduler
+
+    def test_fawa_prefetch_decision(self):
+        for mode, budget, expected in (
+            ("async", None, True),
+            ("sync", 0, False),
+            ("overlap", None, False),
+            ("overlap", 64, False),
+            ("overlap", 63, True),
+            ("overlap", 0, True),
+        ):
+            with self.subTest(mode=mode, budget=budget):
+                scheduler = self._fawa_prefetch_scheduler(mode)
+                req = types.SimpleNamespace(
+                    request_id="r", status="waiting", num_tokens=192
+                )
+                if mode == "overlap":
+                    with self.assertRaisesRegex(RuntimeError, "scheduler patch"):
+                        scheduler.get_num_new_matched_tokens(req, 0)
+                req._ucm_fawa_prefetch_budget = budget
+                self.assertEqual(
+                    scheduler.get_num_new_matched_tokens(req, 0), (128, expected)
+                )
+
+    def test_fawa_prefetch_during_other_request_compute(self):
+        scheduler = self._fawa_prefetch_scheduler("overlap")
+        output = types.SimpleNamespace(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=types.SimpleNamespace(req_ids=[]),
+            preempted_req_ids=set(),
+            finished_req_ids=set(),
+            num_scheduled_tokens={"A": 64},
+        )
+        for name, budget, rows in (
+            ("A", None, ([10, 11, 12], [20, 21, 22])),
+            ("B", 0, ([30, 31], [40, 41])),
+        ):
+            req = types.SimpleNamespace(
+                request_id=name,
+                status="waiting",
+                num_tokens=192,
+                _ucm_fawa_prefetch_budget=budget,
+            )
+            assert scheduler.get_num_new_matched_tokens(req, 0) == (128, name == "B")
+            scheduler.update_state_after_alloc(
+                req, types.SimpleNamespace(get_block_ids=lambda: rows), 128
+            )
+            if name == "A":
+                output.scheduled_new_reqs.append(
+                    types.SimpleNamespace(req_id=name, block_ids=rows)
+                )
+
+        metadata = scheduler.build_connector_meta(output)
+        a, b = metadata.request_meta["A"], metadata.request_meta["B"]
+        assert not a.load_async and a.dump_keys == [b"c"]
+        assert b.load_async and b.dump_keys == []
+        assert a.load_vllm_block_ids == ([10, 11], [21])
+        assert b.load_vllm_block_ids == ([30, 31], [41])
+
+        output.scheduled_new_reqs = [
+            types.SimpleNamespace(req_id="B", block_ids=([30, 31, 32], [40, 41, 42]))
+        ]
+        output.num_scheduled_tokens = {"B": 64}
+        resumed = scheduler.build_connector_meta(output).request_meta["B"]
+        assert resumed.load_keys == []
+        assert resumed.dump_keys == [b"c"]
+
+    @staticmethod
+    def _fawa_native_request(name):
+        return types.SimpleNamespace(
+            request_id=name, status="waiting", num_tokens=192, kv_transfer_params=None
+        )
+
+    def test_fawa_native_overlap_needs_an_allocated_computing_request(self):
+        scheduler = self._fawa_prefetch_scheduler("native_overlap")
+        rows = {"A": ([10, 11, 12], [20, 21, 22]), "B": ([30, 31], [40, 41])}
+        output = types.SimpleNamespace(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=types.SimpleNamespace(req_ids=[]),
+            preempted_req_ids=set(),
+            finished_req_ids=set(),
+            num_scheduled_tokens={"A": 64},
+        )
+
+        # The first request of an idle batch is synchronous, however often the
+        # scheduler looks it up before allocating it.
+        a, b = self._fawa_native_request("A"), self._fawa_native_request("B")
+        for _ in range(3):
+            self.assertEqual(scheduler.get_num_new_matched_tokens(a, 0), (128, False))
+        self.assertFalse(scheduler._fawa_batch_has_compute)
+        # A sibling selected by AscendMultiConnector can be loading remotely.
+        scheduler.update_state_after_alloc(
+            self._fawa_native_request("sibling"),
+            types.SimpleNamespace(blocks=((), ())),
+            0,
+        )
+        self.assertFalse(scheduler._fawa_batch_has_compute)
+
+        scheduler.update_state_after_alloc(
+            a, types.SimpleNamespace(get_block_ids=lambda: rows["A"]), 128
+        )
+        self.assertTrue(scheduler._fawa_batch_has_compute)
+        output.scheduled_new_reqs.append(
+            types.SimpleNamespace(req_id="A", block_ids=rows["A"])
+        )
+        self.assertEqual(scheduler.get_num_new_matched_tokens(b, 0), (128, True))
+        scheduler.update_state_after_alloc(
+            b, types.SimpleNamespace(get_block_ids=lambda: rows["B"]), 128
+        )
+
+        metadata = scheduler.build_connector_meta(output)
+        self.assertFalse(metadata.request_meta["A"].load_async)
+        self.assertTrue(metadata.request_meta["B"].load_async)
+        self.assertEqual(metadata.request_meta["B"].load_keys, [b"a", b"b"])
+        # The batch state belongs to one schedule() call.
+        self.assertFalse(scheduler._fawa_batch_has_compute)
+        self.assertEqual(
+            scheduler.get_num_new_matched_tokens(self._fawa_native_request("C"), 0),
+            (128, False),
+        )
+
+        # A request promoted to compute after its prefetch completed counts.
+        scheduler.update_state_after_alloc(
+            b, types.SimpleNamespace(get_block_ids=lambda: rows["B"]), 0
+        )
+        self.assertTrue(scheduler._fawa_batch_has_compute)
+        self.assertEqual(
+            scheduler.get_num_new_matched_tokens(self._fawa_native_request("D"), 0),
+            (128, True),
+        )
+
+    def test_fawa_native_overlap_parked_load_is_not_compute(self):
+        scheduler = self._fawa_prefetch_scheduler("native_overlap")
+        b = self._fawa_native_request("B")
+        scheduler._fawa_batch_has_compute = True
+        self.assertEqual(scheduler.get_num_new_matched_tokens(b, 0), (128, True))
+        scheduler._fawa_batch_has_compute = False
+        scheduler.update_state_after_alloc(
+            b, types.SimpleNamespace(get_block_ids=lambda: ([30, 31], [40, 41])), 128
+        )
+        self.assertIn("B", scheduler._pending_async_load_dispatches)
+        self.assertFalse(scheduler._fawa_batch_has_compute)
+
+    def test_fawa_native_overlap_failed_batch_leaves_no_state(self):
+        scheduler = self._fawa_prefetch_scheduler("native_overlap")
+        a, b = self._fawa_native_request("A"), self._fawa_native_request("B")
+        scheduler.get_num_new_matched_tokens(a, 0)
+        scheduler.update_state_after_alloc(
+            a, types.SimpleNamespace(get_block_ids=lambda: ([10, 11], [20, 21])), 128
+        )
+        scheduler.get_num_new_matched_tokens(b, 0)
+
+        # A rejected allocation raises before a plan is kept.
+        with self.assertRaisesRegex(RuntimeError, "expected 2"):
+            scheduler.update_state_after_alloc(
+                b, types.SimpleNamespace(get_block_ids=lambda: ([30, 31],)), 128
+            )
+        self.assertNotIn("B", scheduler._pending_async_load_dispatches)
+
+        # A failed build_connector_meta still ends the batch.
+        broken = types.SimpleNamespace(
+            scheduled_new_reqs=[
+                types.SimpleNamespace(req_id="A", block_ids=([10, 11],))
+            ],
+            scheduled_cached_reqs=types.SimpleNamespace(req_ids=[]),
+            preempted_req_ids=set(),
+            finished_req_ids=set(),
+            num_scheduled_tokens={"A": 64},
+        )
+        with self.assertRaisesRegex(RuntimeError, "expected 2"):
+            scheduler.build_connector_meta(broken)
+        self.assertFalse(scheduler._fawa_batch_has_compute)
+        self.assertEqual(
+            scheduler.get_num_new_matched_tokens(self._fawa_native_request("C"), 0),
+            (128, False),
+        )
+
+    def test_fawa_may_load_async_is_a_cheap_token_check(self):
+        for mode, expected in (
+            ("async", False),
+            ("sync", False),
+            ("overlap", False),
+            ("native_overlap", True),
+        ):
+            with self.subTest(mode=mode):
+                scheduler = self._fawa_prefetch_scheduler(mode)
+                scheduler.persist_token_threshold = 64
+                scheduler.load_tokens_threshold = 128
+                self.assertEqual(
+                    scheduler.may_load_async(self._fawa_native_request("r")),
+                    expected,
+                )
+                self.assertEqual(scheduler._fawa_may_load_async_seen, expected)
+
+        scheduler = self._fawa_prefetch_scheduler("native_overlap")
+        scheduler.load_tokens_threshold = 128
+        short = self._fawa_native_request("short")
+        short.num_tokens = 128
+        self.assertFalse(scheduler.may_load_async(short))
+        long = self._fawa_native_request("long")
+        long.num_tokens = 129
+        self.assertTrue(scheduler.may_load_async(long))
+        long.skip_reading_external_kv = True
+        self.assertFalse(scheduler.may_load_async(long))
+        d_node = self._fawa_native_request("d")
+        d_node.num_tokens = 4096
+        d_node.kv_transfer_params = {"do_remote_prefill": True}
+        self.assertFalse(scheduler.may_load_async(d_node))
+
+    def test_fawa_default_modes_ignore_the_batch_state(self):
+        for mode, expected in (("async", True), ("sync", False)):
+            with self.subTest(mode=mode):
+                scheduler = self._fawa_prefetch_scheduler(mode)
+                a, b = self._fawa_native_request("A"), self._fawa_native_request("B")
+                self.assertEqual(
+                    scheduler.get_num_new_matched_tokens(a, 0), (128, expected)
+                )
+                scheduler.update_state_after_alloc(
+                    a,
+                    types.SimpleNamespace(get_block_ids=lambda: ([10, 11], [20, 21])),
+                    128,
+                )
+                self.assertFalse(scheduler._fawa_batch_has_compute)
+                self.assertEqual(
+                    scheduler.get_num_new_matched_tokens(b, 0), (128, expected)
+                )
 
     def test_async_resume_uses_full_snapshot_then_appends_cached_blocks(self):
         methods = _load_hma_methods(

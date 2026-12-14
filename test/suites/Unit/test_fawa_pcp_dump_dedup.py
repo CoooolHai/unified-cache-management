@@ -10,7 +10,6 @@ import ast
 import itertools
 import sys
 import types
-from concurrent.futures import Future
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, call
 
@@ -453,7 +452,6 @@ def test_preempted_fawa_dump_cannot_send_after_receive(cancel_before_load_comple
         ),
     )
 
-    store_wait = Future()
     worker = NS(
         tp_dump_tasks={
             ("resumed",): [NS(task="old dump", event_handle=1)],
@@ -461,7 +459,7 @@ def test_preempted_fawa_dump_cannot_send_after_receive(cancel_before_load_comple
         },
         _pending_fawa_loads={
             "resumed": NS(
-                tasks=[NS(task="resumed load", label="FA", wait_future=store_wait)],
+                tasks=[NS(task="resumed load", label="FA", submitted_at=0.0)],
                 event_handle=3,
                 failed=False,
             )
@@ -474,7 +472,12 @@ def test_preempted_fawa_dump_cannot_send_after_receive(cancel_before_load_comple
         _connector_worker_meta=Mock(),
         device=Mock(),
     )
-    worker._rank_consistency.wait_load.side_effect = lambda task, wait: wait()
+    worker._async_load_timeout_s = 0
+    worker._async_load_event_refs = {3: 1}
+    for name in ("_poll_load_task", "_release_async_load_event"):
+        method = _load_class_method(UCM_PATH, "UCMDirectConnector", name)
+        setattr(worker, name, types.MethodType(method, worker))
+    worker._rank_consistency.check_load.return_value = False
     methods["logger"] = Mock()
     for name in method_names - {"build_connector_meta"}:
         setattr(worker, name, types.MethodType(methods[name], worker))
@@ -494,9 +497,14 @@ def test_preempted_fawa_dump_cannot_send_after_receive(cancel_before_load_comple
         cancelled = worker.get_transfer_results({"resumed"})
         assert not cancelled.finished_sending
         assert not cancelled.finished_recving
+        assert worker._async_load_event_refs == {3: 1}
 
-    store_wait.set_exception(OSError("resumed load failed"))
+    worker._rank_consistency.check_load.return_value = True
+    worker._rank_consistency.wait_load.side_effect = OSError("resumed load failed")
     failed = worker.get_transfer_results(set())
+    worker._rank_consistency.wait_load.assert_called_once_with("resumed load")
+    assert not worker._async_load_event_refs
+    worker.device.destroy_event_handle.assert_any_call(3)
     assert failed.finished_recving == failed.failed_recving == {"resumed"}
     assert not failed.finished_sending
 

@@ -20,6 +20,8 @@
 
 </div>
 
+**dev-0.34** · [在 Ascend 上启动 FAWA 跨请求预取并对比三种加载模式](./scripts/trace_fawa/v034/README.md)
+
 ## UCM 是什么？
 
 **统一缓存管理（Unified Cache Manager，UCM）是位于推理引擎与存储之间的统一 KV Cache 层。** 它负责管理缓存的复用、放置与迁移，请求和推理实例能够复用已有的计算结果。

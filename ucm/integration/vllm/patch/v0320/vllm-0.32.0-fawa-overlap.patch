@@ -1,0 +1,116 @@
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -909,13 +909,39 @@
+                 else:
+                     step_skipped_waiting.appendleft(request_to_skip)
+
+-            while token_budget > 0:
++            # One FAWA prefetch may ride a real prefill, even when it
++            # exhausted the compute budget. Keep the usual admission,
++            # block reservation, failure and cancellation paths.
++            connectors = getattr(self.connector, "_connectors", (self.connector,))
++            fawa_index = next(
++                (
++                    i
++                    for i, child in enumerate(connectors)
++                    if getattr(
++                        getattr(child, "connector", child), "fawa_load_mode", None
++                    ) == "overlap"
++                ),
++                None,
++            )
++            while True:
++                remaining = min(token_budget, input_budget - draft_slots)
++                extra_lookup = remaining <= 0
++                can_prefetch = (
++                    fawa_index is not None
++                    and not defer_prefills
++                    and not self.kv_holding_waiting
++                    and not step_skipped_kv_holding
++                    and self._pause_state == PauseState.UNPAUSED
++                    and any(n > 1 for n in num_scheduled_tokens.values())
++                )
++                if extra_lookup and not can_prefetch:
++                    break
+                 # Requests holding KV blocks are always drained first, and are
+                 # the only ones admitted under PAUSED_NEW (e.g. async KV loads).
+                 request_queue = self.kv_holding_waiting
+                 if not request_queue and self._pause_state == PauseState.UNPAUSED:
+                     request_queue = self.waiting
+-                if not request_queue or input_budget <= draft_slots:
++                if not request_queue:
+                     break
+                 # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
+                 # in `running` but still hold a model-runner request slot.
+@@ -926,6 +952,16 @@
+                 request = request_queue.peek_request()
+                 request_id = request.request_id
+
++                fresh = (
++                    can_prefetch
++                    and request.status == RequestStatus.WAITING
++                    and request.num_computed_tokens == 0
++                    and not request.has_encoder_inputs
++                    and not request.skip_reading_prefix_cache
++                )
++                fawa_selected = False
++                if extra_lookup and not fresh:
++                    break
+                 ready_to_schedule = self._handle_blocked_waiting_request(request)
+                 if not ready_to_schedule:
+                     skip_request(request_queue)
+@@ -975,11 +1011,28 @@
+                         block_aligned_local = (
+                             num_new_local_computed_tokens - partial_tail
+                         )
+-                        ext_tokens, load_kv_async = (
+-                            self.connector.get_num_new_matched_tokens(
+-                                request, block_aligned_local
++                        if fawa_index is not None:
++                            request._ucm_fawa_prefetch_budget = (
++                                max(0, remaining) if fresh else None
+                             )
+-                        )
++                        try:
++                            ext_tokens, load_kv_async = (
++                                self.connector.get_num_new_matched_tokens(
++                                    request, block_aligned_local
++                                )
++                            )
++                        finally:
++                            if fawa_index is not None:
++                                del request._ucm_fawa_prefetch_budget
++                        if fresh:
++                            owners = getattr(
++                                self.connector, "_requests_to_connector", None
++                            )
++                            fawa_selected = (
++                                owners is None or owners.get(request_id) == fawa_index
++                            )
++                            if extra_lookup and not (load_kv_async and fawa_selected):
++                                break
+                         if request.skip_reading_prefix_cache:
+                             ext_tokens, load_kv_async = 0, False
+
+@@ -1065,6 +1118,10 @@
+                         connector_prefix_cache_hits = 0
+                         num_computed_tokens = 0
+                         load_kv_async = False
++
++                    # A local tail or bounded replay can cancel an external hit.
++                    if extra_lookup and not load_kv_async:
++                        break
+
+                     # Skip request with pending mm encoding prefetches
+                     if self._ec_transfer_pending(request, num_computed_tokens):
+@@ -1338,6 +1395,9 @@
+                     self._inflight_prefills.add(request)
+                     self._set_kv_fetch_stage(request, KV_FETCH_IN_PROGRESS)
+                     skip_request(request_queue)
++                    # Do not move younger requests ahead of the prefetch.
++                    if fresh and fawa_selected:
++                        break
+                     continue
+
+                 request = request_queue.pop_request()

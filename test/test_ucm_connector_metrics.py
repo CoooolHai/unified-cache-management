@@ -3110,12 +3110,19 @@ def _async_fawa_worker(has_window=True, load_async=True):
 
 @pytest.mark.parametrize("has_window", [False, True])
 @pytest.mark.parametrize("failure", [None, "submit", "wait", "both_wait"])
-def test_fawa_async_load_drains_before_releasing_cancelled_request(has_window, failure):
+@pytest.mark.parametrize("mode", ["async", "native_overlap"])
+def test_fawa_async_load_drains_before_releasing_cancelled_request(
+    has_window, failure, mode
+):
     _reset_fakes()
     connector = _async_fawa_worker(has_window)
+    connector.fawa_load_mode = mode
     failing_store = connector.wa_store if has_window else connector.fa_store
     if failure == "submit":
         failing_store.load_data.side_effect = RuntimeError("submit failed")
+    if mode == "native_overlap":
+        connector.bind_connector_metadata(connector._get_connector_metadata())
+        connector.fa_store.load_data.assert_called_once()
     connector.start_load_kv(None)
     submitted = [
         store
@@ -3256,6 +3263,102 @@ def test_fawa_async_load_event_released_when_submit_fails():
     assert connector.device.destroyed == connector.device.created
     assert len(connector.device.created) == 1
     assert connector._failed_fawa_loads == {"req"}
+
+
+def test_fawa_candidate_hook_preserves_remote_prefill_and_other_connectors():
+    outer = object.__new__(UCMConnector)
+    request = SimpleNamespace(kv_transfer_params=None, num_tokens=1024)
+    outer.connector = SimpleNamespace()
+    assert not outer.may_load_async(request)
+    request.kv_transfer_params = {"do_remote_prefill": True}
+    assert outer.may_load_async(request)
+    request.kv_transfer_params = None
+    outer.connector = _async_fawa_worker()
+    outer.connector.fawa_load_mode = "native_overlap"
+    outer.connector.persist_token_threshold = 0
+    outer.connector.load_tokens_threshold = 128
+    assert outer.may_load_async(request)
+    assert outer.connector._fawa_may_load_async_seen
+
+
+def test_fawa_native_overlap_does_not_retry_failed_early_submission():
+    _reset_fakes()
+    worker = _async_fawa_worker()
+    worker.fawa_load_mode = "native_overlap"
+    worker.fa_store.load_data.side_effect = RuntimeError("submit failed")
+    metadata = worker._get_connector_metadata()
+    worker.bind_connector_metadata(metadata)
+    worker.fa_store.load_data.assert_called_once()
+    worker.start_load_kv(None)
+    worker.fa_store.load_data.assert_called_once()
+    worker.wa_store.load_data.assert_not_called()
+    assert worker.get_transfer_results(set()).failed_recving == {"req"}
+    worker.clear_connector_metadata()
+    assert not worker._async_load_event_refs
+    assert worker.device.created == worker.device.destroyed
+
+    # A failed prefetch must not suppress the next batch's demand load.
+    worker.fa_store.load_data.side_effect = None
+    demand = metadata.request_meta.pop("req")
+    demand.load_async = False
+    metadata.request_meta["next"] = demand
+    worker.bind_connector_metadata(metadata)
+    worker.start_load_kv(None)
+    worker.clear_connector_metadata()
+    for store in (worker.fa_store, worker.wa_store):
+        store.wait.assert_called_once()
+    assert worker.device.created == worker.device.destroyed
+
+
+@pytest.mark.parametrize("event_sync", [True, False])
+def test_fawa_native_overlap_without_a_valid_event_defers_to_start(event_sync):
+    worker = _async_fawa_worker()
+    worker.fawa_load_mode = "native_overlap"
+    worker.enable_event_sync = event_sync
+    worker.device.get_event_handle = Mock(return_value=0)
+    worker.bind_connector_metadata(worker._get_connector_metadata())
+    worker.fa_store.load_data.assert_not_called()
+    worker.start_load_kv(None)
+    worker.fa_store.load_data.assert_called_once()
+    worker.wa_store.load_data.assert_called_once()
+    worker.clear_connector_metadata()
+    worker.shutdown()
+    assert not worker._pending_fawa_loads
+    assert not worker._async_load_event_refs
+
+
+@pytest.mark.parametrize("mode", ["async", "native_overlap"])
+def test_fawa_mixed_batch_waits_only_for_the_computing_request(mode):
+    worker = _async_fawa_worker()
+    worker.fawa_load_mode = mode
+    worker._submit_load_task = Mock(wraps=worker._submit_load_task)
+    metadata = worker._get_connector_metadata()
+    a = metadata.request_meta.pop("req")
+    b = copy.copy(a)
+    a.load_async = False
+    metadata.request_meta = {"A": a, "B": b}
+    stores = (worker.fa_store, worker.wa_store)
+    for store in stores:
+        store.load_data.side_effect = [object(), object()]
+    worker.bind_connector_metadata(metadata)
+    worker._submit_load_task.assert_not_called()
+    worker.start_load_kv(None)
+    assert [call.args[0] for call in worker._submit_load_task.call_args_list] == [
+        "A",
+        "A",
+        "B",
+        "B",
+    ]
+    worker.clear_connector_metadata()
+    assert set(worker._pending_fawa_loads) == {"B"}
+    for store in stores:
+        assert store.load_data.call_count == 2
+        assert store.wait.call_count == 1
+    assert worker.get_finished(set()) == (None, None)
+    for store in stores:
+        store.check.return_value = True
+    assert worker.get_finished(set()) == (None, {"B"})
+    assert not worker._pending_fawa_loads
 
 
 def test_fawa_sync_load_event_released_after_wait():
@@ -3425,8 +3528,8 @@ def test_fawa_records_submitted_save_bytes():
     connector.wa_store = object()
     connector.window_group_ids = [1]
     connector._poll_completed_dump_tasks = lambda: None
-    connector.tp_size = 1
-    connector.tp_rank = 0
+    connector._async_dump_req_ids = set()
+    connector.dump_owner_size = 1
     connector.wa_dump_block_wise = False
     connector.tp_dump_tasks = {}
     connector.file_size = {"FA": 100, "WA": 40}

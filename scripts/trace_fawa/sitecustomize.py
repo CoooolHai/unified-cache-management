@@ -146,6 +146,8 @@ def patch_engine(module):
 def patch_worker(module):
     cls = module.UCMFAWAConnector
     submit = cls._submit_load_task
+    start_load = cls.start_load_kv
+    wait = cls._wait_load_task
     poll = cls.get_finished
 
     @wraps(submit)
@@ -157,6 +159,34 @@ def patch_worker(module):
             self._dp_rank, "submit", start, end, f"req={task.request_id!r} {task.label}"
         )
         return task
+
+    @wraps(start_load)
+    def start_load_kv(self, *args, **kwargs):
+        start = monotonic_ns()
+        result = start_load(self, *args, **kwargs)
+        end = monotonic_ns()
+        pending = getattr(self, "_deferred_fa", None)
+        _record(
+            self._dp_rank,
+            "fawa_start",
+            start,
+            end,
+            f"deferred_to={getattr(pending, 'boundary', None)}",
+        )
+        return result
+
+    @wraps(wait)
+    def wait_task(self, load_task):
+        start = monotonic_ns()
+        ok = wait(self, load_task)
+        _record(
+            self._dp_rank,
+            "wait_load",
+            start,
+            monotonic_ns(),
+            f"req={load_task.request_id!r} {load_task.label} ok={ok}",
+        )
+        return ok
 
     @wraps(poll)
     def get_finished(self, *args, **kwargs):
@@ -176,6 +206,8 @@ def patch_worker(module):
         return result
 
     cls._submit_load_task = submit_task
+    cls.start_load_kv = start_load_kv
+    cls._wait_load_task = wait_task
     cls.get_finished = get_finished
 
 

@@ -4232,6 +4232,15 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             self.connector = UCMDirectConnector(vllm_config, role, kv_cache_config)
 
     @property
+    def supports_composite_kv_loads(self) -> bool:
+        # Ascend routes V4.1 attention boundaries to opted-in children only.
+        return getattr(self.connector, "_deferred_fa", None) is not None
+
+    def finish_forward(self) -> None:
+        if self.supports_composite_kv_loads:
+            self.connector.finish_forward()
+
+    @property
     def requires_kv_delivery(self) -> bool:
         """UCM is a best-effort cache, not a P/D disaggregation producer.
 

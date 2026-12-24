@@ -1995,6 +1995,7 @@ class UCMV41CompatibilityTest(unittest.TestCase):
         for mode, budget, expected in (
             ("async", None, True),
             ("sync", 0, False),
+            ("layerwise", 0, False),
             ("overlap", None, False),
             ("overlap", 64, False),
             ("overlap", 63, True),
@@ -2170,6 +2171,7 @@ class UCMV41CompatibilityTest(unittest.TestCase):
         for mode, expected in (
             ("async", False),
             ("sync", False),
+            ("layerwise", False),
             ("overlap", False),
             ("native_overlap", True),
         ):

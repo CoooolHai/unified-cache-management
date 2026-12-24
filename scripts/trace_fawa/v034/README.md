@@ -1,4 +1,8 @@
-# dev-0.34 · FAWA 跨请求预取上机指南
+# dev-0.34-layerwise · FAWA 同轮加载与跨请求预取
+
+本分支基于 `dev-0.34` 的 `f9f093b5`。本次先对照 **`sync` 和 `layerwise`**。
+两组均按同步命中调度。新模式在同一轮 Forward 内延后 FA 等待，WA 仍在 Forward 前等完。
+不需要修改 vLLM、vllm-ascend 或 Store。默认模式仍为 `async`，需要显式选模式。
 
 目标环境为 A5（950DT）两节点、DeepSeek-V4.1-Flash、PD 分离、P/D 各 DP8 + TP1。
 以下步骤假定已有可用的 vLLM 0.34.0 + vllm-ascend 0.34.0rc1 服务和 UCM FAWA 配置。
@@ -13,7 +17,7 @@
 在原推理容器内使用服务对应的 Python 环境。已有源码目录可以直接切换分支。
 
 ```bash
-git clone -b dev-0.34 --single-branch https://github.com/CoooolHai/unified-cache-management.git
+git clone -b dev-0.34-layerwise --single-branch https://github.com/CoooolHai/unified-cache-management.git
 cd unified-cache-management
 export PLATFORM=ascend-a5
 python3 -m pip install -v -e . --no-build-isolation
@@ -25,7 +29,7 @@ python3 - <<'PY'
 import inspect
 from ucm.integration.vllm.hma_connector import UCMFAWAConnector
 print(inspect.getfile(UCMFAWAConnector))
-assert 'native_overlap' in inspect.getsource(UCMFAWAConnector)
+assert 'layerwise' in inspect.getsource(UCMFAWAConnector)
 PY
 ```
 
@@ -38,6 +42,7 @@ PY
 | --- | --- | --- | --- |
 | 原始基线 | `async`（默认） | 无 | 统计异步加载后的空轮和排队时间 |
 | 同步基线 | `sync` | 无 | 测同一轮加载并计算能省多少等待 |
+| 同轮延迟等待 | `layerwise` | 无 | 验证前几层计算能否掩盖批量 FA 搬运 |
 | 跨请求预取 | `native_overlap` | `--max-num-inflight-kv-loads 1` | 测 B 的加载能否与 A 的计算重叠 |
 
 按[原有 PD 示例](../../../docs/source/user-guide/pd-disaggregation/distributed_pd.md)，
@@ -48,10 +53,10 @@ PY
 
 ```bash
 : "${P_KV_JSON:?请先设置原 P 节点的 kv-transfer-config JSON}"
-MODE=${MODE:-native_overlap}
+MODE=${MODE:-layerwise}
 FAWA_ARGS=()
 case "$MODE" in
-  async|sync) ;;
+  async|sync|layerwise) ;;
   native_overlap) FAWA_ARGS=(--max-num-inflight-kv-loads 1) ;;
   *) echo "Unknown FAWA mode: $MODE" >&2; exit 1 ;;
 esac
@@ -83,7 +88,7 @@ vllm serve "$MODEL_PATH" "${P_ARGS[@]}" \
   --kv-transfer-config "$FAWA_KV_JSON" "${FAWA_ARGS[@]}"
 ```
 
-每次只启动一种模式，分别用 `MODE=async`、`MODE=sync`、`MODE=native_overlap` 重启 P 服务。
+每次选一种模式，在执行上面的配置生成脚本前设置 `MODE=sync` 或 `MODE=layerwise`，然后重启 P 服务。
 确认日志含 `Init UCM FAWA connector` 和 `is_v41_layout=True`。
 临时 YAML 路径会打印到标准错误，须对所有 P worker 可读。跨容器时指定共享的 `TMPDIR`。
 若直接传入 UCM 配置，跳过生成副本的片段，在 UCM 子项的 `kv_connector_extra_config` 内改模式，
@@ -94,6 +99,36 @@ vllm serve "$MODEL_PATH" "${P_ARGS[@]}" \
 - `native_overlap` 要求正数上限，先用 1。已加载完但还没开始计算的请求也占用名额。
   保持 `enable_event_sync: true`（默认值）。拿不到有效设备事件时，后续加载可能延迟到 forward 之后。
 - 回退时用原 YAML、去掉新增的上限参数并重启 P 服务。原 YAML 未设置模式时默认为 `async`。
+
+### 2.1 验证同轮延迟等待
+
+也可直接在 P 端的 UCM YAML 顶层指定以下配置，保持原有 Store 和 PD 配置。
+
+```yaml
+fawa_load_mode: layerwise
+```
+
+初版只在 Ascend V4.1、PCP=1、无微批切分、运行时图模式为 `NONE` 的 Forward 尝试延后等待。
+保持原本的异步调度设置。若预填充走图模式，用 `--enforce-eager` **同时重测两组**。
+不需要 `--max-num-inflight-kv-loads`，也不需要改通用的 `use_layerwise`。
+先用 `kv_load_failure_policy=fail`，保持两组的 SWA bounded replay 设置一致。
+
+```text
+sync       提交 FA/WA → 等 FA/WA → L0 → L1 → L2 …
+layerwise  提交 FA/WA → 等 WA    → L0 → L1 → 等 FA → L2 …
+```
+
+每个命中请求沿用一次整批 FA 提交。没有持久化 WA 时不提交 WA。首次 FA 使用层从模型的
+`kv_source_layer_ids` 和实际注册的缓存确定，Flash 常见为第 2 层（从 0 编号）。
+先确认前面各层只用窗口 KV，再验证 Ascend 能把复合 Attention 回调路由到 UCM。
+
+- 命中时，P worker 的 `FAWA layerwise FA wait at …layers.2.self_attn.v41_attn` 表明实际走到等待点。
+- `FAWA layerwise fallback to sync` 表示该路径在 Forward 前已同步等待。检查模型、图模式、PCP、微批及子 Connector 类名。无外部命中时没有 FA 等待日志。
+- 如果预期的回调被跳过或顺序异常，Worker 会收回任务并报错。停止测试，改回 `sync`。不要用这轮输出计算性能。
+
+先用固定输入和贪心解码对比多 token 输出、命中长度、失败与无效块计数，再跑下文的单 token 性能测试。
+用 1 请求检查时序，随后复测 `N=128 POOL=128 CC=128`，两组均使用 4096 token 预算、清 HBM、全 DRAM。
+交替运行两组并记录每轮各 DP 的请求数和实际计算步数。不要把不同图模式或发生回退的样本混在一起。
 
 ## 3. 准备一组可重复的 64K 请求
 
@@ -160,9 +195,15 @@ UCM 测试存储，防止上轮的完整后缀也命中。若无法隔离，换�
 ```bash
 LC_ALL=C sort -n "$UCM_FAWA_TRACE_DIR"/*.log > "$UCM_FAWA_TRACE_DIR/timeline.txt"
 grep ' dp=0 ' "$UCM_FAWA_TRACE_DIR/timeline.txt" |
-  grep -E ' (loop|schedule|submit|get_finished|execute_dummy_batch|npu_dummy) '
+  grep -E ' (loop|schedule|submit|fawa_start|wait_load|get_finished|execute_dummy_batch|npu_dummy) '
 ```
 
+- **同轮等待**。两组调度均应为 `sync=['A'] prefetch=[]`。检查 `fawa_start` 的结束时间。
+  `sync` 的 FA、WA `wait_load` 均在该时间前结束。`layerwise` 的 `deferred_to` 应为目标层，
+  FA `wait_load` 在该时间后开始。WA 若存在仍在该时间前等完。
+  查看 `ucm:layerwise_batch_load_wait_duration_sum_ms` 观察 FA 等待残余，
+  `ucm:layerwise_batch_load_duration_sum_ms` 包含从首个 FA 提交返回到整批等待结束的计算时间。
+  这两项均为主机侧耗时。用 NPU profiler 检查拷贝与计算是否重叠，最终比较关闭 trace 后的 TTFT 和吞吐。
 - **单请求**。外部命中时，`sync` 和 `native_overlap` 的首次计算应出现 `sync=['A']`，
   同轮有计算 token。对比 `async` 的加载专用零 token 步、dummy 次数与持续时间。
   其他 DP rank 的同步仍可能引发 dummy。
@@ -177,7 +218,7 @@ schedule tokens=6625 compute={'C': 6625} sync=[] prefetch=[]
 ```
 
 正式压测前恢复原 `PYTHONPATH`、取消 `UCM_FAWA_TRACE_DIR` 并重启 P 服务。
-每档跑三种模式，建议各测 3 轮，按相同规则剔除预热数据。单请求档保留每次正式样本。
+每档先测同步基线和同轮等待，建议各测至少 3 轮，按相同规则剔除预热数据。单请求档保留每次正式样本。
 
 | 场景 | 请求数 N | 前缀池 POOL | 并发上限 CC | 关注项 |
 | --- | ---: | ---: | --- | --- |

@@ -897,6 +897,16 @@ class FAWAPendingLoad:
 
 
 @dataclass
+class _DeferredFA:
+    """One forward owns the FA tasks and the prerequisite shared with WA."""
+
+    boundary: str
+    swa_only: tuple[str, ...]
+    tasks: list[FAWALoadTask]
+    event_handle: int
+
+
+@dataclass
 class FAWADumpTask:
     """Outstanding FAWA dump task submitted to one backing store."""
 
@@ -1034,9 +1044,16 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         self.tp_dump_tasks: dict[tuple, list[FAWADumpTask]] = {}
         self.wa_dump_block_wise = self.launch_config.get("wa_dump_block_wise", True)
         self.fawa_load_mode = self.launch_config.get("fawa_load_mode", "async")
-        if self.fawa_load_mode not in ("async", "sync", "overlap", "native_overlap"):
+        self._deferred_fa: Optional[_DeferredFA] = None
+        if self.fawa_load_mode not in (
+            "async",
+            "sync",
+            "overlap",
+            "native_overlap",
+            "layerwise",
+        ):
             raise ValueError(
-                "fawa_load_mode must be async, sync, overlap or native_overlap"
+                "fawa_load_mode must be async, sync, overlap, native_overlap or layerwise"
             )
         if self.fawa_load_mode == "native_overlap":
             # vLLM consults may_load_async for full batches only with this cap.
@@ -2792,6 +2809,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         )
 
     def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
+        self.finish_forward()
         super().bind_connector_metadata(connector_metadata)
         # A mixed batch already calls start_load_kv before forward. Preserve
         # demand-first submission order there. An async-only batch would wait
@@ -2810,14 +2828,130 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             self._submitted_at_bind = True
             self._start_fawa_loads(connector_metadata)
 
+    def _layerwise_boundary(
+        self, context: "ForwardContext"
+    ) -> Optional[tuple[str, tuple[str, ...]]]:
+        """Only defer in a live eager forward with a reachable Ascend V4.1 hook."""
+        parallel = self._vllm_config.parallel_config
+        if (
+            not self.is_ascend_v41_layout
+            or getattr(parallel, "prefill_context_parallel_size", 1) != 1
+            or getattr(parallel, "use_ubatching", False)
+            or getattr(context, "ubatch_slices", None)
+        ):
+            return None
+        mode = getattr(context, "cudagraph_runtime_mode", None)
+        if getattr(mode, "name", None) != "NONE" or not getattr(
+            context, "attn_metadata", None
+        ):
+            return None
+        layers = getattr(context, "no_compile_layers", {})
+        model = self._vllm_config.model_config
+        config = getattr(model, "hf_text_config", None) or model.hf_config
+        sources = getattr(config, "kv_source_layer_ids", None)
+        if not sources or min(sources) <= 0:
+            return None
+        first = min(sources)
+        suffix = f".layers.{first}.self_attn.long_kv_cache"
+        fa_names = {
+            name
+            for group_id in self.fa_group_ids
+            for name in self._kv_cache_config.kv_cache_groups[group_id].layer_names
+        }
+        roots = [
+            name.removesuffix(suffix) for name in fa_names if name.endswith(suffix)
+        ]
+        if len(roots) != 1:
+            return None
+        prefix = roots[0]
+        names = tuple(
+            f"{prefix}.layers.{idx}.self_attn.v41_attn" for idx in range(first + 1)
+        )
+        for name in names[:-1]:
+            layer = layers.get(name)
+            role = getattr(layer, "role", None)
+            caches = getattr(layer, "kv_transfer_cache_names", None)
+            if (
+                getattr(role, "has_long_context", None) is not False
+                or caches is None
+                or fa_names.intersection(caches)
+            ):
+                return None
+        target = layers.get(names[-1])
+        target_caches = getattr(target, "kv_transfer_cache_names", None)
+        target_role = getattr(target, "role", None)
+        if (
+            getattr(target, "v41_layer_name", None) != names[-1]
+            or not target_caches
+            or prefix + suffix not in target_caches
+            or getattr(target_role, "is_kv_source", None) is not True
+        ):
+            return None
+
+        return names[-1], names[:-1]
+
+    def _can_route_fa_wait(self, target) -> bool:
+        # A MultiConnector or a legacy wrapper may hide the child from Ascend.
+        # Probe the same routing predicate that the attention op will use.
+        try:
+            from vllm.distributed.kv_transfer import (
+                get_kv_transfer_group,
+                has_kv_transfer_group,
+                is_v1_kv_transfer_group,
+            )
+            from vllm_ascend.attention.utils import _kv_layer_transfer_connectors
+        except ImportError:
+            return False
+        if not has_kv_transfer_group() or not is_v1_kv_transfer_group():
+            return False
+        group = get_kv_transfer_group()
+        return group.has_connector_metadata() and any(
+            getattr(child, "connector", None) is self
+            for child in _kv_layer_transfer_connectors(group, target)
+        )
+
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         metadata = self._get_connector_metadata()
         if not isinstance(metadata, UCMFAWAConnectorMetadata):
             raise RuntimeError(f"Unexpected FAWA metadata type: {type(metadata)}")
-        if not getattr(self, "_submitted_at_bind", False):
-            self._start_fawa_loads(metadata)
+        if getattr(self, "_submitted_at_bind", False):
+            return
+        boundary = None
+        if getattr(self, "fawa_load_mode", None) == "layerwise" and any(
+            req.load_keys and not req.load_async
+            for req in metadata.request_meta.values()
+        ):
+            if self._deferred_fa is not None:
+                raise RuntimeError("FAWA load already pending for this forward")
+            boundary = self._layerwise_boundary(forward_context)
+            if boundary is None:
+                logger.warning_once(
+                    "FAWA layerwise fallback to sync: expected eager Ascend V4.1 "
+                    "with PCP=1 and a reachable first KV source callback."
+                )
+        self._start_fawa_loads(metadata, boundary)
+        pending = getattr(self, "_deferred_fa", None)
+        if pending is None:
+            return
+        try:
+            if self._can_route_fa_wait(
+                forward_context.no_compile_layers[pending.boundary]
+            ):
+                return
+        except Exception:
+            self._drain_deferred_fa()
+            raise
+        else:
+            logger.warning_once(
+                "FAWA layerwise fallback to sync: Ascend cannot route the FA wait."
+            )
+            self._drain_deferred_fa()
 
-    def _start_fawa_loads(self, metadata: UCMFAWAConnectorMetadata) -> None:
+    def _start_fawa_loads(
+        self,
+        metadata: UCMFAWAConnectorMetadata,
+        boundary: Optional[tuple[str, tuple[str, ...]]] = None,
+    ) -> None:
         # Sync loads share a prerequisite released below. Async requests
         # retain the event from metadata binding until their tasks drain.
         load_event_handle = 0
@@ -2913,6 +3047,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 else:
                     # Keep the historical sync behavior: invalidate both the
                     # load and dump blocks through the request metadata.
+                    boundary = None
                     self._handle_load_err(request_id)
 
         sync_tasks = [
@@ -2922,10 +3057,73 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             for task in tasks
             if task.request_id == request_id
         ]
+        if boundary is not None:
+            # WA may be needed by layer zero. Keep the shared event alive
+            # until all FA writes have finished, even after WA has drained.
+            fa_tasks = [task for task in sync_tasks if task.label == "FA"]
+            if fa_tasks:
+                self._deferred_fa = _DeferredFA(*boundary, fa_tasks, load_event_handle)
+                self._wait_all_load_task(
+                    [task for task in sync_tasks if task.label != "FA"]
+                )
+                return
         self._wait_all_load_task(sync_tasks)
 
         if load_event_handle:
             self.device.destroy_event_handle(load_event_handle)
+
+    def _drain_deferred_fa(self) -> None:
+        pending = self._deferred_fa
+        if pending is None:
+            return
+        self._deferred_fa = None
+        try:
+            self._wait_all_load_task(pending.tasks)
+        finally:
+            if pending.event_handle:
+                self.device.destroy_event_handle(pending.event_handle)
+
+    def wait_for_layer_load(self, layer_name: str) -> None:
+        pending = getattr(self, "_deferred_fa", None)
+        if pending is None or layer_name in pending.swa_only:
+            return
+        # Never accept a later hook as proof that the first consumer waited.
+        if layer_name != pending.boundary:
+            self._drain_deferred_fa()
+            raise RuntimeError(
+                f"FAWA layerwise expected {pending.boundary}, received {layer_name}"
+            )
+        start = time.monotonic()
+        self._drain_deferred_fa()
+        end = time.monotonic()
+        wait_ms = (end - start) * 1000
+        ucmmetrics.update_stats(
+            {
+                "layerwise_batch_load_duration_sum_ms": (
+                    end - pending.tasks[0].submitted_at
+                )
+                * 1000,
+                "layerwise_batch_load_wait_duration_sum_ms": wait_ms,
+            }
+        )
+        logger.info_once("FAWA layerwise FA wait at %s", layer_name)
+        logger.debug(
+            "FAWA layerwise tasks=%d wait_ms=%.3f",
+            len(pending.tasks),
+            wait_ms,
+        )
+
+    def finish_forward(self) -> None:
+        if getattr(self, "_deferred_fa", None) is not None:
+            # A late wait cannot repair attention that already read stale KV.
+            self._drain_deferred_fa()
+            raise RuntimeError("FAWA layerwise missed the FA wait before attention")
+
+    def clear_connector_metadata(self) -> None:
+        try:
+            self.finish_forward()
+        finally:
+            super().clear_connector_metadata()
 
     def _poll_pending_fawa_loads(self, *, wait_all: bool = False) -> set[str]:
         finished = set(self._finished_async_load_req_ids)
@@ -2982,6 +3180,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             ucmmetrics.update_stats({"load_bytes_total": load_bytes})
 
     def wait_for_save(self) -> None:
+        if getattr(self, "_deferred_fa", None) is not None:
+            self.finish_forward()
         metadata = self._get_connector_metadata()
         if not isinstance(metadata, UCMFAWAConnectorMetadata):
             raise RuntimeError(f"Unexpected FAWA metadata type: {type(metadata)}")
@@ -3316,6 +3516,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         )
 
     def shutdown(self) -> None:
+        if getattr(self, "_deferred_fa", None) is not None:
+            self._drain_deferred_fa()
         if self._pending_fawa_loads:
             self._poll_pending_fawa_loads(wait_all=True)
         self._release_bound_async_load_event()
